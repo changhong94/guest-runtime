@@ -369,8 +369,13 @@ const (
 
 type Message struct {
 	// RestoreEnvdInit is an optional host-authorized /init body, handled before ACK.
-	RestoreEnvdInit        json.RawMessage `json:"restore_envd_init,omitempty"`
-	RestoreEnvdInitialized bool            `json:"restore_envd_initialized,omitempty"`
+	RestoreEnvdInit        json.RawMessage  `json:"restore_envd_init,omitempty"`
+	RestoreCompactExecutor bool             `json:"restore_compact_executor,omitempty"`
+	RestoreQuietInit       bool             `json:"restore_quiet_init,omitempty"`
+	RestoreReuseDiagBuffer bool             `json:"restore_reuse_diag_buffer,omitempty"`
+	RestoreTrace           bool             `json:"restore_trace,omitempty"`
+	RestoreTimings         map[string]int64 `json:"restore_timings,omitempty"`
+	RestoreEnvdInitialized bool             `json:"restore_envd_initialized,omitempty"`
 	// InitialLaunchStateV1 is advertised in hello before Launch apply.
 	InitialLaunchStateV1 bool                `json:"initial_launch_state_v1,omitempty"`
 	InitialLaunchState   *InitialLaunchState `json:"initial_launch_state,omitempty"`

@@ -21,7 +21,16 @@ import (
 
 // This protocol is private to two instances of the same executable. It is
 // preserved together with them in a memory snapshot, not exposed as a Host ABI.
+type executorRestore struct {
+	Type    string           `json:"type"`
+	Epoch   uint32           `json:"epoch"`
+	Init    json.RawMessage  `json:"init,omitempty"`
+	Quiet   bool             `json:"quiet,omitempty"`
+	Timings map[string]int64 `json:"timings,omitempty"`
+}
+
 type executorMessage struct {
+	Restore     *executorRestore  `json:"restore,omitempty"`
 	TraceSentNS int64             `json:"trace_sent_ns,omitempty"`
 	ID          uint64            `json:"id,omitempty"`
 	Reply       bool              `json:"reply,omitempty"`
@@ -145,6 +154,7 @@ func (l *executorLink) sendContext(ctx context.Context, msg executorMessage, fd 
 	if err == nil {
 		err = wireio.WriteAll(l.conn, b)
 	}
+
 	if err != nil {
 		l.close()
 	}
@@ -196,6 +206,8 @@ func (l *executorLink) receive() (_ executorMessage, fd int, err error) {
 	if _, err = io.ReadFull(l.conn, header[n:]); err != nil {
 		return executorMessage{}, fd, err
 	}
+	headerDone := executorMonotonicNS()
+	headerCPU := executorProcessCPUNS()
 	size := binary.LittleEndian.Uint32(header)
 	if size == 0 || size > proto.MaxMessageBytes+4096 {
 		return executorMessage{}, fd, errors.New("invalid executor message size")
@@ -204,8 +216,22 @@ func (l *executorLink) receive() (_ executorMessage, fd int, err error) {
 	if _, err = io.ReadFull(l.conn, b); err != nil {
 		return executorMessage{}, fd, err
 	}
+	payloadDone := executorMonotonicNS()
+	payloadCPU := executorProcessCPUNS()
 	var msg executorMessage
 	err = json.Unmarshal(b, &msg)
+	decoded := executorMonotonicNS()
+	decodedCPU := executorProcessCPUNS()
+	if t := executorTrace(msg); err == nil && t != nil {
+		t["ipc_header_done_mono_ns"] = headerDone
+		t["ipc_payload_read_ns"] = payloadDone - headerDone
+		t["ipc_decode_ns"] = decoded - payloadDone
+		t["ipc_decode_process_cpu_ns"] = decodedCPU - payloadCPU
+		t["ipc_payload_process_cpu_ns"] = payloadCPU - headerCPU
+		t["ipc_decoded_mono_ns"] = decoded
+		t["ipc_message_bytes"] = int64(size)
+		t["ipc_sent_mono_ns"] = msg.TraceSentNS
+	}
 	return msg, fd, err
 }
 
@@ -246,6 +272,10 @@ func (l *executorLink) serve(handler func(executorMessage, *int) (executorMessag
 		receivedNS := executorMonotonicNS()
 		go func(msg executorMessage, fd int) {
 			startedNS := executorMonotonicNS()
+			if t := executorTrace(msg); t != nil {
+				t["ipc_dispatch_ns"] = startedNS - receivedNS
+				t["ipc_handler_start_mono_ns"] = startedNS
+			}
 			defer func() {
 				if fd >= 0 {
 					_ = unix.Close(fd)
@@ -329,4 +359,23 @@ func outerPIDFromFD(fd int) (int, error) {
 		}
 	}
 	return 0, errors.New("primary identity descriptor is not a pidfd")
+}
+
+func executorTrace(msg executorMessage) map[string]int64 {
+	if msg.Restore != nil {
+		return msg.Restore.Timings
+	}
+	if msg.Request != nil {
+		return msg.Request.RestoreTimings
+	}
+	return nil
+}
+
+// Process CPU includes all inner-init goroutines; it is not per-thread CPU.
+func executorProcessCPUNS() int64 {
+	var ts unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_PROCESS_CPUTIME_ID, &ts) != nil {
+		return 0
+	}
+	return ts.Nano()
 }

@@ -204,7 +204,17 @@ func (c *executorClient) reattachSessionInitAck(conn *vsockConn, epoch uint32, a
 	defer c.admission.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	handed, err := c.transfer(ctx, executorMessage{Op: "resume_attach", Request: &proto.Message{Type: ack, Epoch: epoch, RestoreEnvdInit: initBody}}, conn)
+	if activeRestoreTrace != nil {
+		activeRestoreTrace["executor_lock_ns"] = admitted.Sub(started).Nanoseconds()
+		activeRestoreTrace["outer_send_wall_ns"] = time.Now().UnixNano()
+	}
+	msg := executorMessage{Op: "resume_attach"}
+	if activeRestoreCompactExecutor {
+		msg.Restore = &executorRestore{Type: ack, Epoch: epoch, Init: initBody, Quiet: activeRestoreQuietInit, Timings: activeRestoreTrace}
+	} else {
+		msg.Request = &proto.Message{Type: ack, Epoch: epoch, RestoreEnvdInit: initBody, RestoreTimings: activeRestoreTrace, RestoreQuietInit: activeRestoreQuietInit}
+	}
+	handed, err := c.transfer(ctx, msg, conn)
 	logf("restore stages executor_lock_ns=%d executor_rpc_ns=%d", admitted.Sub(started).Nanoseconds(), time.Since(admitted).Nanoseconds())
 	if err == nil {
 		c.paused = false
@@ -298,8 +308,15 @@ func takeExecutorConn(fd *int) (*vsockConn, error) {
 }
 
 func (e *innerExecutor) handle(msg executorMessage, fd *int) (executorMessage, error) {
+	lockStart := time.Now()
 	e.mu.Lock()
+	if t := executorTrace(msg); t != nil {
+		t["inner_lock_ns"] = time.Since(lockStart).Nanoseconds()
+	}
 	defer e.mu.Unlock()
+	if msg.Restore != nil && (msg.Op != "resume_attach" || msg.Request != nil) {
+		return executorMessage{}, errors.New("invalid compact restore envelope")
+	}
 	if msg.Op == "launch" {
 		if e.launchOnce || msg.Launch == nil {
 			return executorMessage{}, errors.New("invalid or duplicate inner launch")
@@ -329,10 +346,17 @@ func (e *innerExecutor) handle(msg executorMessage, fd *int) (executorMessage, e
 				handed, err = sup.runSession(conn, msg.Request)
 			}
 		} else if msg.Op == "resume_attach" {
-			if msg.Request == nil || (msg.Request.Type != proto.TypeRestoreAck && msg.Request.Type != proto.TypeForkRestoreAck && msg.Request.Type != proto.TypeAttachAck) {
+			if msg.Restore != nil {
+				r := msg.Restore
+				if r.Type != proto.TypeRestoreAck && r.Type != proto.TypeForkRestoreAck && r.Type != proto.TypeAttachAck {
+					err = errors.New("invalid reattach acknowledgment")
+				} else {
+					handed, err = reattachExecutionInitAckQuiet(conn, sup, r.Epoch, r.Type, r.Init, r.Quiet, r.Timings)
+				}
+			} else if msg.Request == nil || (msg.Request.Type != proto.TypeRestoreAck && msg.Request.Type != proto.TypeForkRestoreAck && msg.Request.Type != proto.TypeAttachAck) {
 				err = errors.New("invalid reattach acknowledgment")
 			} else {
-				handed, err = reattachExecutionInitAck(conn, sup, msg.Request.Epoch, msg.Request.Type, msg.Request.RestoreEnvdInit)
+				handed, err = reattachExecutionInitAckQuiet(conn, sup, msg.Request.Epoch, msg.Request.Type, msg.Request.RestoreEnvdInit, msg.Request.RestoreQuietInit, msg.Request.RestoreTimings)
 			}
 		} else {
 			handed, err = sup.attachSession(conn)

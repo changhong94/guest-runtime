@@ -30,6 +30,16 @@ const (
 	vsockDialDeadline = 5 * time.Second
 )
 
+// Detailed entry diagnostics are disabled unless explicitly requested.
+// Accessed only while managementLifecycle is held; copied across the private RPC.
+var activeRestoreTrace map[string]int64
+
+// Serialized with the same management lifecycle barrier as activeRestoreTrace.
+var activeRestoreQuietInit bool
+var activeRestoreCompactExecutor bool
+
+var restoreEntryTiming = os.Getenv("KUASAR_RESTORE_ENTRY_TIMING") == "1"
+
 // vsockConn wraps an AF_VSOCK SOCK_STREAM fd as io.ReadWriteCloser
 // implementing the deadline-aware net.Conn surface that
 // proto.{Read,Write}Message needs.
@@ -360,6 +370,7 @@ func handleReverseConn(c *vsockConn, execution executionControl) bool {
 	})
 }
 func handleReverseConnShutdown(c *vsockConn, execution executionControl, shutdown func()) (handedToMUX bool) {
+	entryStarted := time.Now()
 	// Per-conn handshake deadline: tight enough that a stuck host can't
 	// pin a goroutine forever, generous enough for quiesce (drop_caches +
 	// the MUX-close round-trip can take a few seconds). Cleared before a
@@ -367,15 +378,42 @@ func handleReverseConnShutdown(c *vsockConn, execution executionControl, shutdow
 	// deadline, to unblock its read loop).
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 
+	if restoreEntryTiming {
+		logf("restore stages connection read_start")
+	}
+	readStarted := time.Now()
 	req, err := proto.ReadMessage(c)
+	readFinished := time.Now()
+	if restoreEntryTiming && err == nil {
+		logf("restore stages connection read_done type=%s", req.Type)
+	}
 	if err != nil {
 		logf("reverse-channel: read: %v", err)
 		return false
 	}
 	switch req.Type {
 	case proto.TypeShutdown, proto.TypeQuiesce, proto.TypeRestore, proto.TypeForkRestore, proto.TypeAttach:
+		if restoreEntryTiming {
+			logf("restore stages connection lock_start type=%s", req.Type)
+		}
+		lockStarted := time.Now()
 		managementLifecycle.Lock()
+		lockFinished := time.Now()
 		defer managementLifecycle.Unlock()
+		if req.Type == proto.TypeForkRestore || req.Type == proto.TypeRestore {
+			activeRestoreTrace = nil
+			activeRestoreQuietInit = req.RestoreQuietInit
+			activeRestoreCompactExecutor = req.RestoreCompactExecutor
+			defer func() { activeRestoreCompactExecutor = false }()
+			defer func() { activeRestoreQuietInit = false }()
+			if req.RestoreTrace {
+				activeRestoreTrace = map[string]int64{"read_ns": readFinished.Sub(readStarted).Nanoseconds(), "lifecycle_lock_ns": lockFinished.Sub(lockStarted).Nanoseconds()}
+			}
+			defer func() { activeRestoreTrace = nil }()
+		}
+		if restoreEntryTiming && (req.Type == proto.TypeRestore || req.Type == proto.TypeForkRestore) {
+			logf("restore stages entry setup_ns=%d read_ns=%d dispatch_ns=%d lifecycle_lock_ns=%d entry_total_ns=%d", readStarted.Sub(entryStarted).Nanoseconds(), readFinished.Sub(readStarted).Nanoseconds(), lockStarted.Sub(readFinished).Nanoseconds(), lockFinished.Sub(lockStarted).Nanoseconds(), lockFinished.Sub(entryStarted).Nanoseconds())
+		}
 		if client, ok := execution.(*executorClient); ok && client.stopping.Load() && req.Type != proto.TypeShutdown {
 			_ = proto.WriteMessage(c, &proto.Message{Type: proto.TypeError, Msg: "sandbox is shutting down"})
 			return false
@@ -422,6 +460,10 @@ func handleReverseConnShutdown(c *vsockConn, execution executionControl, shutdow
 		stage := func(name string) {
 			now := time.Now()
 			stageParts = append(stageParts, fmt.Sprintf("%s=%d", name, now.Sub(stageLast).Nanoseconds()))
+			if activeRestoreTrace != nil {
+				activeRestoreTrace[name+"_ns"] = now.Sub(stageLast).Nanoseconds()
+				activeRestoreTrace[name+"_end_wall_ns"] = now.UnixNano()
+			}
 			stageLast = now
 		}
 		defer func() {
@@ -468,19 +510,38 @@ func handleReverseConnShutdown(c *vsockConn, execution executionControl, shutdow
 			}
 			// Socket cleanup and CRNG reseeding touch independent state. Join
 			// both before networking, thaw, or publishing the restore ACK.
+			var udpNS, tcpNS, entropyNS int64
 			if err := joinForkIdentity(
 				func() error {
 					return checkForkSocketIdentity(
-						func() error { return validateInheritedSocketTables(os.ReadFile, []string{"udp", "udp6"}, keepIP) },
-						func() error { return resetInheritedTCP(keepIP) },
+						func() error {
+							t := time.Now()
+							defer func() { udpNS = time.Since(t).Nanoseconds() }()
+							return validateInheritedSocketTables(os.ReadFile, []string{"udp", "udp6"}, keepIP)
+						},
+						func() error {
+							t := time.Now()
+							defer func() { tcpNS = time.Since(t).Nanoseconds() }()
+							return resetInheritedTCPBuffered(req.RestoreReuseDiagBuffer, keepIP)
+						},
 					)
 				},
-				func() error { return reseedForkKernel(req.ForkEntropy) },
+				func() error {
+					t := time.Now()
+					defer func() { entropyNS = time.Since(t).Nanoseconds() }()
+					return reseedForkKernel(req.ForkEntropy)
+				},
 			); err != nil {
 				_ = proto.WriteMessage(c, &proto.Message{Type: proto.TypeError, Msg: err.Error()})
 				return false
 			}
 			stage("socket_identity_and_entropy")
+			if activeRestoreTrace != nil {
+				activeRestoreTrace["udp_ns"] = udpNS
+				activeRestoreTrace["tcp_ns"] = tcpNS
+				activeRestoreTrace["entropy_ns"] = entropyNS
+			}
+			logf("restore stages identity udp_ns=%d tcp_ns=%d entropy_ns=%d", udpNS, tcpNS, entropyNS)
 			if req.Network != nil {
 				if err := validateForkNetwork(req.Network); err != nil {
 					_ = proto.WriteMessage(c, &proto.Message{Type: proto.TypeError, Msg: err.Error()})
@@ -662,6 +723,9 @@ func finishReattachAck(c *vsockConn, execution executionControl, epoch uint32, n
 		}
 	}
 	thawDone = time.Now()
+	if activeRestoreTrace != nil {
+		activeRestoreTrace["thaw_ns"] = thawDone.Sub(usageDone).Nanoseconds()
+	}
 	// The production inner executor can acknowledge readiness and take the
 	// MUX in one private RPC. It writes ACK only after reopening its gates.
 	var handed bool
@@ -845,7 +909,10 @@ func notifyAppExited(code, sig int) {
 func reattachExecutionAck(c *vsockConn, execution executionControl, epoch uint32, ack string) (bool, error) {
 	return reattachExecutionInitAck(c, execution, epoch, ack, nil)
 }
-func reattachExecutionInitAck(c *vsockConn, execution executionControl, epoch uint32, ack string, initBody json.RawMessage) (bool, error) {
+func reattachExecutionInitAck(c *vsockConn, execution executionControl, epoch uint32, ack string, initBody json.RawMessage, trace ...map[string]int64) (bool, error) {
+	return reattachExecutionInitAckQuiet(c, execution, epoch, ack, initBody, false, trace...)
+}
+func reattachExecutionInitAckQuiet(c *vsockConn, execution executionControl, epoch uint32, ack string, initBody json.RawMessage, quiet bool, trace ...map[string]int64) (bool, error) {
 	started := time.Now()
 	var prepared, initialized time.Time
 	defer func() {
@@ -858,13 +925,21 @@ func reattachExecutionInitAck(c *vsockConn, execution executionControl, epoch ui
 	}
 	prepared = time.Now()
 	if len(initBody) > 0 {
-		if err := initializeRestoredEnvd(initBody); err != nil {
+		if err := initializeRestoredEnvd(initBody, quiet); err != nil {
 			return false, err
 		}
 	}
 	initialized = time.Now()
+	var timings map[string]int64
+	if len(trace) > 0 && trace[0] != nil {
+		timings = trace[0]
+		timings["inner_prepare_ns"] = prepared.Sub(started).Nanoseconds()
+		timings["envd_init_ns"] = initialized.Sub(prepared).Nanoseconds()
+		timings["inner_begin_wall_ns"] = started.UnixNano()
+		timings["guest_ack_wall_ns"] = time.Now().UnixNano()
+	}
 	spec := execution.stdioSpec()
-	if err := proto.WriteMessage(c, &proto.Message{Type: ack, Epoch: epoch, Stdio: &spec, AppState: proto.AppStateRunning, RestoreEnvdInitialized: len(initBody) > 0}); err != nil {
+	if err := proto.WriteMessage(c, &proto.Message{RestoreTimings: timings, Type: ack, Epoch: epoch, Stdio: &spec, AppState: proto.AppStateRunning, RestoreEnvdInitialized: len(initBody) > 0}); err != nil {
 		return false, err
 	}
 	return execution.attachSession(c)

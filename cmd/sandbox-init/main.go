@@ -1103,6 +1103,11 @@ func parseMemInfoBytes(line string) (uint64, error) {
 var initStart = time.Now()
 
 func logf(format string, args ...any) {
+	// Restore diagnostics are opt-in: synchronous console/kmsg writes must
+	// not add blocking work to the production readiness barrier.
+	if strings.HasPrefix(format, "restore stages ") && !restoreEntryTiming {
+		return
+	}
 	elapsedMs := time.Since(initStart).Milliseconds()
 	fmt.Fprintf(os.Stderr, "[sandbox-init][T+%dms] "+format+"\n",
 		append([]any{elapsedMs}, args...)...)

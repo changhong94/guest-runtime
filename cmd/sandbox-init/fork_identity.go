@@ -76,7 +76,7 @@ func parseDiagReply(buf []byte, seq uint32) (records []tcpIdentity, done bool, e
 	return records, done, nil
 }
 
-func diagRequest(fd int, seq uint32, kind uint16, family byte, id *[48]byte) ([]tcpIdentity, error) {
+func diagRequest(fd int, seq uint32, kind uint16, family byte, id *[48]byte, scratch ...[]byte) ([]tcpIdentity, error) {
 	req := make([]byte, 72)
 	binary.NativeEndian.PutUint32(req, uint32(len(req)))
 	binary.NativeEndian.PutUint16(req[4:], kind)
@@ -97,7 +97,12 @@ func diagRequest(fd int, seq uint32, kind uint16, family byte, id *[48]byte) ([]
 	}
 	var records []tcpIdentity
 	for {
-		buf := make([]byte, 65536)
+		var buf []byte
+		if len(scratch) == 1 {
+			buf = scratch[0]
+		} else {
+			buf = make([]byte, 65536)
+		}
 		n, sender, err := unix.Recvfrom(fd, buf, unix.MSG_TRUNC)
 		if err != nil {
 			return nil, err
@@ -121,6 +126,12 @@ func diagRequest(fd int, seq uint32, kind uint16, family byte, id *[48]byte) ([]
 // the child's host TAP is DOWN. It preserves listeners, and never sends resets
 // to the parent's peer through the gated child link. Unsupported kernels fail.
 func resetInheritedTCP(keepIP ...net.IP) error {
+	return resetInheritedTCPBuffered(false, keepIP...)
+}
+
+// Reuse storage only within one fenced cleanup operation. Parsed records own
+// their bytes; no scratch data survives the operation or replaces validation.
+func resetInheritedTCPBuffered(reuse bool, keepIP ...net.IP) error {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
 		return err
@@ -132,8 +143,12 @@ func resetInheritedTCP(keepIP ...net.IP) error {
 	if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 2}); err != nil {
 		return err
 	}
+	var scratch [][]byte
+	if reuse {
+		scratch = [][]byte{make([]byte, 65536)}
+	}
 	return resetInheritedTCPWith(func(seq uint32, kind uint16, family byte, id *[48]byte) ([]tcpIdentity, error) {
-		return diagRequest(fd, seq, kind, family, id)
+		return diagRequest(fd, seq, kind, family, id, scratch...)
 	}, keepIP...)
 }
 

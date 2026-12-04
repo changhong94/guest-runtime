@@ -53,7 +53,7 @@ func prepareLocalInitConnection() error {
 // Runs in the inner executor's network namespace after identity renewal and
 // thaw. No interpreter/tenant command is launched; the ordinary envd handler
 // still validates and applies the complete init request before readiness.
-func initializeRestoredEnvd(body json.RawMessage) error {
+func initializeRestoredEnvd(body json.RawMessage, quiet ...bool) error {
 	if len(body) == 0 || len(body) > 512<<10 || !json.Valid(body) {
 		return errors.New("invalid restored envd initialization")
 	}
@@ -62,18 +62,18 @@ func initializeRestoredEnvd(body json.RawMessage) error {
 		if st.Mode()&os.ModeSocket == 0 {
 			return errors.New("invalid local init socket")
 		}
-		return initializeRestoredEnvdTransport(body, "http://localhost/init", socket)
+		return initializeRestoredEnvdTransport(body, "http://localhost/init", socket, quiet...)
 	} else if !os.IsNotExist(err) {
 		return errors.New("inspect local init socket")
 	}
 	// Compatibility only: never replay a failed or rejected Unix request.
-	return initializeRestoredEnvdAt(body, "http://127.0.0.1:49983/init")
+	return initializeRestoredEnvdTransport(body, "http://127.0.0.1:49983/init", "", quiet...)
 }
 
 func initializeRestoredEnvdAt(body json.RawMessage, endpoint string) error {
 	return initializeRestoredEnvdTransport(body, endpoint, "")
 }
-func initializeRestoredEnvdTransport(body json.RawMessage, endpoint, socket string) error {
+func initializeRestoredEnvdTransport(body json.RawMessage, endpoint, socket string, quiet ...bool) error {
 	started := time.Now()
 	var mono unix.Timespec
 	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono)
@@ -89,7 +89,12 @@ func initializeRestoredEnvdTransport(body json.RawMessage, endpoint, socket stri
 		reused.Store(info.Reused)
 		connected.Store(time.Since(started).Nanoseconds())
 	}, WroteRequest: func(httptrace.WroteRequestInfo) { written.Store(time.Since(started).Nanoseconds()) }, GotFirstResponseByte: func() { firstByte.Store(time.Since(started).Nanoseconds()) }}
-	ctx, cancel := context.WithTimeout(httptrace.WithClientTrace(context.Background(), trace), 10*time.Second)
+	ctx := context.Background()
+	diagnostics := len(quiet) == 0 || !quiet[0]
+	if diagnostics {
+		ctx = httptrace.WithClientTrace(ctx, trace)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	fallback := &http.Transport{}
 	var tr http.RoundTripper = fallback
@@ -108,7 +113,9 @@ func initializeRestoredEnvdTransport(body json.RawMessage, endpoint, socket stri
 		return errors.New("construct restored envd initialization")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Kuasar-Init-Timing", "1")
+	if diagnostics {
+		req.Header.Set("X-Kuasar-Init-Timing", "1")
+	}
 	response, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		return errors.New("restored envd initialization transport failed")
